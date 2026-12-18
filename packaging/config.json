@@ -1,0 +1,24 @@
+{
+  "name": "LiquidIslandMusic",
+  "displayName": "Island Music 27",
+  "repository": "SorenNing/LiquidIslandMusic",
+  "package": "com.ning.liquidislandmusic",
+  "version": "0.1.0",
+  "deployment": "17.0",
+  "baseline": "Folder 27 0.1.18 (SorenNing/LiquidFolder 5bd4132)",
+  "author": "Ning",
+  "maintainer": "Ning",
+  "buildPolicy": "workflow_dispatch only; source sync plus per-blob verification first; one authorized dual run; no automatic retries",
+  "variants": {
+    "rootless": {
+      "arch": "arm64",
+      "architecture": "iphoneos-arm64",
+      "prefix": "var/jb"
+    },
+    "roothide": {
+      "arch": "arm64e",
+      "architecture": "iphoneos-arm64e",
+      "prefix": ""
+    }
+  }
+}

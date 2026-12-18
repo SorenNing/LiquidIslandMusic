@@ -1,0 +1,921 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <notify.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#import "LIIslandIPC.h"
+#include "LIIslandSlots.h"
+
+static bool LIUsedSlots[LI_ISLAND_MAX_SLOTS] = {};
+
+static char LIBindingKey;
+static char LILayerBindingKey;
+static char LIBlackFillOriginalAlphaKey;
+static char LIGainMapOriginalAlphaKey;
+static char LISuppressedAlphaKey;
+static char LIUpdatingAlphaKey;
+
+static Ivar LIBlackFillIvar = NULL;
+static Ivar LIGainMapIvar = NULL;
+
+@class LIIslandBinding;
+@class LIIslandBackdropView;
+
+// Forward declarations for all static helpers
+static Class LIBackdropLayerClass(void);
+static Class LIFilterClass(void);
+static SEL LITypeSelector(void);
+static SEL LIFilterWithTypeSelector(void);
+static SEL LIGroupNameSelector(void);
+static SEL LIContinuousCornerRadiusSelector(void);
+static SEL LIElementViewControllerSelector(void);
+static SEL LIElementViewProviderSelector(void);
+static SEL LIElementIdentifierSelector(void);
+static id LISendObject(id object, SEL selector);
+static BOOL LISignature(Method method, unsigned count);
+static BOOL LIIsNowPlayingContainer(UIView *container);
+static BOOL LIIsExpandedNowPlaying(UIView *container);
+static CGFloat LIResolveCornerRadius(UIView *container, UIView *fill, UIView *gainMap);
+static LIIslandBinding *LIAssociatedBinding(id object, const void *key);
+static void LISetWeakBinding(id object, const void *key, LIIslandBinding *binding);
+static NSArray<NSString *> *LIConfigurationKeys(void);
+static NSMutableDictionary<NSString *, id> *LICopyConfiguration(CALayer *layer);
+static void LIRestoreConfiguration(CALayer *layer, NSDictionary *configuration);
+static void LISetIfChanged(CALayer *layer, NSString *key, id value);
+static BOOL LIHasOwnFilters(NSArray *filters);
+static BOOL LIApply(LIIslandBinding *binding, NSString *name, BOOL probe);
+static void LIInstallLayerHook(void);
+static void LIInstallAlphaLockForClass(Class cls);
+static void LISetBackgroundTransparent(UIView *view, const void *origKey, BOOL transparent);
+static uint64_t LIReadyState(void);
+static NSHashTable<UIView *> *LISeen(void);
+static void LIRestoreBinding(LIIslandBinding *binding);
+static void LIRefreshContainer(UIView *container);
+static void LITickAll(void);
+static void LIInstallContainerHooks(void);
+static void LIScanView(UIView *view, NSUInteger *budget);
+
+static Class LIBackdropLayerClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cls = NSClassFromString(@"CABackdropLayer"); });
+    return cls;
+}
+
+static Class LIFilterClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cls = NSClassFromString(@"CAFilter"); });
+    return cls;
+}
+
+static SEL LITypeSelector(void) {
+    static SEL sel;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sel = NSSelectorFromString(@"type"); });
+    return sel;
+}
+
+static SEL LIFilterWithTypeSelector(void) {
+    static SEL sel;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sel = NSSelectorFromString(@"filterWithType:"); });
+    return sel;
+}
+
+static SEL LIGroupNameSelector(void) {
+    static SEL sel;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sel = NSSelectorFromString(@"groupName"); });
+    return sel;
+}
+
+static SEL LIContinuousCornerRadiusSelector(void) {
+    static SEL sel;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sel = NSSelectorFromString(@"continuousCornerRadius"); });
+    return sel;
+}
+
+static SEL LIElementViewControllerSelector(void) {
+    static SEL sel;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sel = NSSelectorFromString(@"elementViewController"); });
+    return sel;
+}
+
+static SEL LIElementViewProviderSelector(void) {
+    static SEL sel;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sel = NSSelectorFromString(@"elementViewProvider"); });
+    return sel;
+}
+
+static SEL LIElementIdentifierSelector(void) {
+    static SEL sel;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sel = NSSelectorFromString(@"elementIdentifier"); });
+    return sel;
+}
+
+static id LISendObject(id object, SEL selector) {
+    if (!object || !selector || ![object respondsToSelector:selector]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(object, selector);
+}
+
+static BOOL LISignature(Method method, unsigned count) {
+    if (!method) return NO;
+    return method_getNumberOfArguments(method) == count;
+}
+
+static BOOL LIIsNowPlayingContainer(UIView *container) {
+    id controller = LISendObject(container, LIElementViewControllerSelector());
+    id provider = LISendObject(controller, LIElementViewProviderSelector());
+    id identifier = LISendObject(provider, LIElementIdentifierSelector());
+    return [identifier isKindOfClass:NSString.class] &&
+           [identifier isEqualToString:@"systemApertureElementIdentifierNowPlaying"];
+}
+
+static BOOL LIIsExpandedNowPlaying(UIView *container) {
+    if (!container || !container.window || container.hidden) return NO;
+    CGRect bounds = container.bounds;
+    if (CGRectGetWidth(bounds) <= 300.0 || CGRectGetHeight(bounds) <= 150.0) return NO;
+    return LIIsNowPlayingContainer(container);
+}
+
+static CGFloat LIReadLayerCornerRadius(CALayer *layer) {
+    if (!layer) return 0.0;
+    SEL contSel = LIContinuousCornerRadiusSelector();
+    if ([layer respondsToSelector:contSel]) {
+        CGFloat r = ((CGFloat (*)(id, SEL))objc_msgSend)(layer, contSel);
+        if (isfinite(r) && r > 0.5) return r;
+    }
+    CGFloat r = layer.cornerRadius;
+    return (isfinite(r) && r > 0.5) ? r : 0.0;
+}
+
+static CGFloat LIResolveCornerRadius(UIView *container, UIView *fill, UIView *gainMap) {
+    CGFloat r = LIReadLayerCornerRadius(fill.layer);
+    if (r <= 0.5) r = LIReadLayerCornerRadius(container.layer);
+    if (r <= 0.5) r = LIReadLayerCornerRadius(gainMap.layer);
+    if (r <= 0.5) r = 44.0;
+    CGFloat halfShort = fmin(CGRectGetWidth(container.bounds), CGRectGetHeight(container.bounds)) * 0.5;
+    if (halfShort > 1.0 && r > halfShort) r = halfShort;
+    return r;
+}
+
+@interface LIIslandBackdropView : UIView
+@end
+
+@implementation LIIslandBackdropView
++ (Class)layerClass {
+    return LIBackdropLayerClass() ?: CALayer.class;
+}
+@end
+
+@interface LIIslandBinding : NSObject
+@property(nonatomic) uint32_t slot;
+@property(nonatomic) int token;
+@property(nonatomic) uint64_t packed;
+@property(nonatomic) uint8_t variant;
+@property(nonatomic) BOOL active;
+@property(nonatomic) BOOL needsConfigSync;
+@property(nonatomic) BOOL probe;
+@property(nonatomic) BOOL applying;
+@property(nonatomic, weak) UIView *container;
+@property(nonatomic, strong) LIIslandBackdropView *backdropView;
+@property(nonatomic, weak) CALayer *backdrop;
+@property(nonatomic, copy) NSString *filterName;
+@property(nonatomic, copy) NSString *groupName;
+@property(nonatomic, strong) id cachedFilter;
+@property(nonatomic, copy) NSArray *originalFilters;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, id> *originalConfiguration;
+@end
+
+@interface LIWeakBinding : NSObject
+@property(nonatomic, weak) LIIslandBinding *binding;
+@end
+
+@implementation LIWeakBinding
+@end
+
+static LIIslandBinding *LIAssociatedBinding(id object, const void *key) {
+    return ((LIWeakBinding *)objc_getAssociatedObject(object, key)).binding;
+}
+
+static void LISetWeakBinding(id object, const void *key, LIIslandBinding *binding) {
+    if (!object) return;
+    LIWeakBinding *box = binding ? [LIWeakBinding new] : nil;
+    box.binding = binding;
+    objc_setAssociatedObject(object, key, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static NSArray<NSString *> *LIConfigurationKeys(void) {
+    static NSArray<NSString *> *keys;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keys = @[@"scale", @"enabled", @"groupName", @"groupNamespace",
+                 @"usesGlobalGroupNamespace", @"layerUsesCoreImageFilters",
+                 @"windowServerAware", @"ignoresScreenClip", @"marginWidth",
+                 @"zoom", @"allowsInPlaceFiltering", @"reducesCaptureBitDepth",
+                 @"zoomEnabled"];
+    });
+    return keys;
+}
+
+static NSMutableDictionary<NSString *, id> *LICopyConfiguration(CALayer *layer) {
+    NSMutableDictionary<NSString *, id> *out = [NSMutableDictionary dictionaryWithCapacity:13];
+    for (NSString *key in LIConfigurationKeys()) {
+        @try { out[key] = [layer valueForKey:key] ?: NSNull.null; }
+        @catch (__unused NSException *exception) {}
+    }
+    return out;
+}
+
+static void LIRestoreConfiguration(CALayer *layer, NSDictionary *configuration) {
+    for (NSString *key in configuration) {
+        @try {
+            id value = configuration[key];
+            [layer setValue:(value == NSNull.null ? nil : value) forKey:key];
+        } @catch (__unused NSException *exception) {}
+    }
+}
+
+@implementation LIIslandBinding
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _slot = UINT32_MAX;
+        _token = -1;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    int token = _token;
+    uint32_t slot = _slot;
+    CALayer *layer = _backdrop;
+    NSArray *filters = _originalFilters;
+    NSDictionary *configuration = _originalConfiguration;
+    BOOL restore = _active;
+    void (^cleanup)(void) = ^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [CATransaction setCompletionBlock:^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (slot < LI_ISLAND_MAX_SLOTS) {
+                    LIIslandReleaseSlot(LIUsedSlots, LI_ISLAND_MAX_SLOTS, slot);
+                }
+            });
+        }];
+        if (token >= 0) {
+            notify_set_state(token, 0);
+            char name[128];
+            snprintf(name, sizeof(name), LI_ISLAND_STATE_SLOT_PREFIX "%u", slot);
+            notify_post(name);
+            notify_cancel(token);
+        }
+        if (restore && layer && !LIAssociatedBinding(layer, &LILayerBindingKey)) {
+            @try {
+                layer.filters = filters;
+                LIRestoreConfiguration(layer, configuration);
+            } @catch (__unused NSException *exception) {}
+        }
+        [CATransaction commit];
+    };
+    if ([NSThread isMainThread]) cleanup();
+    else dispatch_async(dispatch_get_main_queue(), cleanup);
+}
+@end
+
+static void LISetIfChanged(CALayer *layer, NSString *key, id value) {
+    @try {
+        id old = [layer valueForKey:key];
+        if ((old == value) || [old isEqual:value]) return;
+        [layer setValue:value forKey:key];
+    } @catch (__unused NSException *exception) {}
+}
+
+static IMP LIOriginalFilters, LIOriginalEnabled, LIOriginalScale;
+static IMP LIOriginalIgnoresScreenClip, LIOriginalMarginWidth, LIOriginalZoom, LIOriginalAllowsInPlace;
+static IMP LIOriginalGroupName, LIOriginalGroupNamespace, LIOriginalUsesGlobalGroupNamespace;
+
+static BOOL LIHasOwnFilters(NSArray *filters) {
+    if (filters.count != 1) return NO;
+    @try {
+        id type = [filters.firstObject valueForKey:@"type"];
+        return [type isKindOfClass:NSString.class] && [type hasPrefix:@LI_ISLAND_FILTER_PREFIX];
+    } @catch (__unused NSException *exception) { return NO; }
+}
+
+static BOOL LIApply(LIIslandBinding *binding, NSString *name, BOOL probe) {
+    CALayer *layer = binding.backdrop;
+    if (!layer || binding.applying || !name) return NO;
+    if (binding.active && !binding.needsConfigSync && binding.probe == probe &&
+        binding.cachedFilter && [binding.filterName isEqualToString:name]) {
+        NSArray *existingFilters = layer.filters;
+        BOOL filterIntact = existingFilters.count == 1 && existingFilters.firstObject == binding.cachedFilter;
+        BOOL groupIntact = YES;
+        SEL groupSel = LIGroupNameSelector();
+        if ([layer respondsToSelector:groupSel]) {
+            id currentGroup = ((id (*)(id, SEL))objc_msgSend)(layer, groupSel);
+            groupIntact = [currentGroup isKindOfClass:NSString.class] &&
+                          [currentGroup isEqualToString:binding.groupName];
+        } else {
+            @try {
+                id currentGroup = [layer valueForKey:@"groupName"];
+                groupIntact = [currentGroup isKindOfClass:NSString.class] &&
+                              [currentGroup isEqualToString:binding.groupName];
+            } @catch (__unused NSException *exception) {}
+        }
+        if (filterIntact && groupIntact) return YES;
+        if (!groupIntact) binding.needsConfigSync = YES;
+    }
+
+    binding.applying = YES;
+    BOOL success = NO;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    @try {
+        if (binding.needsConfigSync) {
+            LISetIfChanged(layer, @"enabled", @YES);
+            LISetIfChanged(layer, @"scale", @1);
+            LISetIfChanged(layer, @"ignoresScreenClip", @NO);
+            LISetIfChanged(layer, @"marginWidth", @0);
+            LISetIfChanged(layer, @"zoom", @0);
+            LISetIfChanged(layer, @"allowsInPlaceFiltering", @NO);
+            LISetIfChanged(layer, @"reducesCaptureBitDepth", @NO);
+            LISetIfChanged(layer, @"zoomEnabled", @NO);
+            LISetIfChanged(layer, @"usesGlobalGroupNamespace", @NO);
+            LISetIfChanged(layer, @"layerUsesCoreImageFilters", @NO);
+            LISetIfChanged(layer, @"windowServerAware", @NO);
+            LISetIfChanged(layer, @"groupName", binding.groupName);
+            LISetIfChanged(layer, @"groupNamespace", @"com.ning.liquidislandmusic.glass");
+        }
+        NSArray *filters = layer.filters;
+        id current = filters.count == 1 ? filters.firstObject : nil;
+        SEL type = LITypeSelector();
+        BOOL matches = binding.probe == probe &&
+            ((binding.cachedFilter && current == binding.cachedFilter) ||
+             ([current respondsToSelector:type] &&
+              [((id (*)(id, SEL))objc_msgSend)(current, type) isEqualToString:name]));
+        if (!matches) {
+            Class cls = LIFilterClass();
+            SEL selector = LIFilterWithTypeSelector();
+            id filter = [cls respondsToSelector:selector] ?
+                ((id (*)(id, SEL, id))objc_msgSend)(cls, selector, name) : nil;
+            if (filter) {
+                if (probe) [filter setValue:@0.01 forKey:@"inputRadius"];
+                layer.filters = @[filter];
+                binding.cachedFilter = filter;
+                matches = YES;
+            }
+        } else if (!binding.cachedFilter && current) {
+            binding.cachedFilter = current;
+        }
+        if (matches) {
+            binding.filterName = name;
+            binding.probe = probe;
+            binding.active = YES;
+            binding.needsConfigSync = NO;
+            success = YES;
+        }
+    } @catch (__unused NSException *exception) {}
+    @finally {
+        [CATransaction commit];
+        binding.applying = NO;
+    }
+    return success;
+}
+
+static void LISetFilters(CALayer *layer, SEL command, NSArray *filters) {
+    LIIslandBinding *binding = LIAssociatedBinding(layer, &LILayerBindingKey);
+    if (NSThread.isMainThread && binding.active && !binding.applying &&
+        binding.backdrop == layer && !LIHasOwnFilters(filters)) {
+        binding.originalFilters = filters;
+        return;
+    }
+    ((void (*)(id, SEL, id))LIOriginalFilters)(layer, command, filters);
+    if (!binding.active || binding.applying || binding.backdrop != layer) return;
+    if (!LIHasOwnFilters(filters)) {
+        binding.originalFilters = filters;
+        binding.cachedFilter = nil;
+    }
+    if (NSThread.isMainThread) LIApply(binding, binding.filterName, binding.probe);
+    else {
+        __weak LIIslandBinding *weakBinding = binding;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LIIslandBinding *live = weakBinding;
+            if (live.active && LIAssociatedBinding(live.backdrop, &LILayerBindingKey) == live) {
+                LIApply(live, live.filterName, live.probe);
+            }
+        });
+    }
+}
+
+static void LISetEnabled(CALayer *layer, SEL command, BOOL enabled) {
+    LIIslandBinding *binding = LIAssociatedBinding(layer, &LILayerBindingKey);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (NSThread.isMainThread && !enabled) binding.originalConfiguration[@"enabled"] = @(enabled);
+        ((void (*)(id, SEL, BOOL))LIOriginalEnabled)(layer, command, YES);
+        return;
+    }
+    ((void (*)(id, SEL, BOOL))LIOriginalEnabled)(layer, command, enabled);
+}
+
+static void LISetScale(CALayer *layer, SEL command, double scale) {
+    LIIslandBinding *binding = LIAssociatedBinding(layer, &LILayerBindingKey);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (NSThread.isMainThread && fabs(scale - 1.0) > 0.0001) binding.originalConfiguration[@"scale"] = @(scale);
+        ((void (*)(id, SEL, double))LIOriginalScale)(layer, command, 1.0);
+        return;
+    }
+    ((void (*)(id, SEL, double))LIOriginalScale)(layer, command, scale);
+}
+
+static void LISetIgnoresScreenClip(CALayer *layer, SEL command, BOOL ignores) {
+    LIIslandBinding *binding = LIAssociatedBinding(layer, &LILayerBindingKey);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (NSThread.isMainThread && ignores) binding.originalConfiguration[@"ignoresScreenClip"] = @(ignores);
+        ((void (*)(id, SEL, BOOL))LIOriginalIgnoresScreenClip)(layer, command, NO);
+        return;
+    }
+    ((void (*)(id, SEL, BOOL))LIOriginalIgnoresScreenClip)(layer, command, ignores);
+}
+
+static void LISetMarginWidth(CALayer *layer, SEL command, double width) {
+    LIIslandBinding *binding = LIAssociatedBinding(layer, &LILayerBindingKey);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (NSThread.isMainThread && fabs(width) > 0.0001) binding.originalConfiguration[@"marginWidth"] = @(width);
+        ((void (*)(id, SEL, double))LIOriginalMarginWidth)(layer, command, 0.0);
+        return;
+    }
+    ((void (*)(id, SEL, double))LIOriginalMarginWidth)(layer, command, width);
+}
+
+static void LISetZoom(CALayer *layer, SEL command, double zoom) {
+    LIIslandBinding *binding = LIAssociatedBinding(layer, &LILayerBindingKey);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (NSThread.isMainThread && fabs(zoom) > 0.0001) binding.originalConfiguration[@"zoom"] = @(zoom);
+        ((void (*)(id, SEL, double))LIOriginalZoom)(layer, command, 0.0);
+        return;
+    }
+    ((void (*)(id, SEL, double))LIOriginalZoom)(layer, command, zoom);
+}
+
+static void LISetAllowsInPlace(CALayer *layer, SEL command, BOOL allows) {
+    LIIslandBinding *binding = LIAssociatedBinding(layer, &LILayerBindingKey);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (NSThread.isMainThread && allows) binding.originalConfiguration[@"allowsInPlaceFiltering"] = @(allows);
+        ((void (*)(id, SEL, BOOL))LIOriginalAllowsInPlace)(layer, command, NO);
+        return;
+    }
+    ((void (*)(id, SEL, BOOL))LIOriginalAllowsInPlace)(layer, command, allows);
+}
+
+static void LISetGroupName(CALayer *layer, SEL command, NSString *groupName) {
+    LIIslandBinding *binding = LIAssociatedBinding(layer, &LILayerBindingKey);
+    if (binding.active && !binding.applying && binding.backdrop == layer && binding.groupName) {
+        if (NSThread.isMainThread && (!groupName || ![groupName isEqualToString:binding.groupName])) {
+            binding.originalConfiguration[@"groupName"] = groupName ? [groupName copy] : NSNull.null;
+        }
+        ((void (*)(id, SEL, id))LIOriginalGroupName)(layer, command, binding.groupName);
+        return;
+    }
+    ((void (*)(id, SEL, id))LIOriginalGroupName)(layer, command, groupName);
+}
+
+static void LISetGroupNamespace(CALayer *layer, SEL command, NSString *ns) {
+    LIIslandBinding *binding = LIAssociatedBinding(layer, &LILayerBindingKey);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        NSString *expected = @"com.ning.liquidislandmusic.glass";
+        if (NSThread.isMainThread && (!ns || ![ns isEqualToString:expected])) {
+            binding.originalConfiguration[@"groupNamespace"] = ns ? [ns copy] : NSNull.null;
+        }
+        ((void (*)(id, SEL, id))LIOriginalGroupNamespace)(layer, command, expected);
+        return;
+    }
+    ((void (*)(id, SEL, id))LIOriginalGroupNamespace)(layer, command, ns);
+}
+
+static void LISetUsesGlobalGroupNamespace(CALayer *layer, SEL command, BOOL usesGlobal) {
+    LIIslandBinding *binding = LIAssociatedBinding(layer, &LILayerBindingKey);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (NSThread.isMainThread && usesGlobal) {
+            binding.originalConfiguration[@"usesGlobalGroupNamespace"] = @(usesGlobal);
+        }
+        ((void (*)(id, SEL, BOOL))LIOriginalUsesGlobalGroupNamespace)(layer, command, NO);
+        return;
+    }
+    ((void (*)(id, SEL, BOOL))LIOriginalUsesGlobalGroupNamespace)(layer, command, usesGlobal);
+}
+
+static void LIInstallOwnedSetter(Class cls, NSString *selectorName, IMP replacement, IMP *originalOut) {
+    if (!cls || *originalOut) return;
+    SEL selector = NSSelectorFromString(selectorName);
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!LISignature(method, 3)) return;
+    class_addMethod(cls, selector, method_getImplementation(method), method_getTypeEncoding(method));
+    unsigned count = 0;
+    Method *owned = class_copyMethodList(cls, &count);
+    Method local = NULL;
+    for (unsigned j = 0; j < count; ++j) {
+        if (method_getName(owned[j]) == selector) local = owned[j];
+    }
+    free(owned);
+    if (!local) return;
+    *originalOut = method_setImplementation(local, replacement);
+}
+
+static void LIInstallLayerHook(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    Class cls = LIBackdropLayerClass();
+    if (!cls || cls == CALayer.class) return;
+    LIInstallOwnedSetter(cls, @"setFilters:", (IMP)LISetFilters, &LIOriginalFilters);
+    LIInstallOwnedSetter(cls, @"setEnabled:", (IMP)LISetEnabled, &LIOriginalEnabled);
+    LIInstallOwnedSetter(cls, @"setScale:", (IMP)LISetScale, &LIOriginalScale);
+    LIInstallOwnedSetter(cls, @"setIgnoresScreenClip:", (IMP)LISetIgnoresScreenClip, &LIOriginalIgnoresScreenClip);
+    LIInstallOwnedSetter(cls, @"setMarginWidth:", (IMP)LISetMarginWidth, &LIOriginalMarginWidth);
+    LIInstallOwnedSetter(cls, @"setZoom:", (IMP)LISetZoom, &LIOriginalZoom);
+    LIInstallOwnedSetter(cls, @"setAllowsInPlaceFiltering:", (IMP)LISetAllowsInPlace, &LIOriginalAllowsInPlace);
+    LIInstallOwnedSetter(cls, @"setGroupName:", (IMP)LISetGroupName, &LIOriginalGroupName);
+    LIInstallOwnedSetter(cls, @"setGroupNamespace:", (IMP)LISetGroupNamespace, &LIOriginalGroupNamespace);
+    LIInstallOwnedSetter(cls, @"setUsesGlobalGroupNamespace:", (IMP)LISetUsesGlobalGroupNamespace, &LIOriginalUsesGlobalGroupNamespace);
+    if (LIOriginalFilters) installed = YES;
+}
+
+// Per-class alpha lock for _blobEnablingBlackFillView / _gainMapView so SpringBoard
+// transitions cannot briefly flash the opaque black fill back to alpha = 1 while expanded.
+static NSMutableDictionary<NSString *, NSValue *> *LIOriginalAlphaImps(void) {
+    static NSMutableDictionary<NSString *, NSValue *> *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
+    return map;
+}
+
+static void LIHookedSetAlpha(UIView *selfView, SEL _cmd, CGFloat alpha) {
+    NSNumber *updating = objc_getAssociatedObject(selfView, &LIUpdatingAlphaKey);
+    NSNumber *suppressed = objc_getAssociatedObject(selfView, &LISuppressedAlphaKey);
+    CGFloat effectiveAlpha = alpha;
+    if (suppressed.boolValue && !updating.boolValue) {
+        // Record latest requested non-zero alpha for clean restoration on collapse.
+        if (objc_getAssociatedObject(selfView, &LIBlackFillOriginalAlphaKey)) {
+            objc_setAssociatedObject(selfView, &LIBlackFillOriginalAlphaKey, @(alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (objc_getAssociatedObject(selfView, &LIGainMapOriginalAlphaKey)) {
+            objc_setAssociatedObject(selfView, &LIGainMapOriginalAlphaKey, @(alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        effectiveAlpha = 0.0;
+    }
+    Class cls = object_getClass(selfView);
+    IMP orig = NULL;
+    NSMutableDictionary<NSString *, NSValue *> *map = LIOriginalAlphaImps();
+    while (cls) {
+        NSValue *val = map[NSStringFromClass(cls)];
+        if (val) { orig = (IMP)val.pointerValue; break; }
+        cls = class_getSuperclass(cls);
+    }
+    if (orig) {
+        ((void (*)(id, SEL, CGFloat))orig)(selfView, _cmd, effectiveAlpha);
+    }
+}
+
+static void LIInstallAlphaLockForClass(Class cls) {
+    if (!cls || cls == UIView.class || ![cls isSubclassOfClass:UIView.class]) return;
+    NSString *key = NSStringFromClass(cls);
+    if (!key) return;
+    NSMutableDictionary<NSString *, NSValue *> *map = LIOriginalAlphaImps();
+    if (map[key]) return;
+    SEL sel = @selector(setAlpha:);
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!LISignature(method, 3)) return;
+    class_addMethod(cls, sel, method_getImplementation(method), method_getTypeEncoding(method));
+    unsigned count = 0;
+    Method *owned = class_copyMethodList(cls, &count);
+    Method local = NULL;
+    for (unsigned j = 0; j < count; ++j) {
+        if (method_getName(owned[j]) == sel) local = owned[j];
+    }
+    free(owned);
+    if (!local) return;
+    IMP orig = method_setImplementation(local, (IMP)LIHookedSetAlpha);
+    if (orig) map[key] = [NSValue valueWithPointer:(void *)orig];
+}
+
+static void LISetBackgroundTransparent(UIView *view, const void *origKey, BOOL transparent) {
+    if (!view || ![view isKindOfClass:UIView.class]) return;
+    LIInstallAlphaLockForClass(object_getClass(view));
+    NSNumber *original = objc_getAssociatedObject(view, origKey);
+    if (transparent) {
+        if (!original) {
+            original = @(view.alpha);
+            objc_setAssociatedObject(view, origKey, original, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        objc_setAssociatedObject(view, &LISuppressedAlphaKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (view.alpha != 0.0) {
+            objc_setAssociatedObject(view, &LIUpdatingAlphaKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            view.alpha = 0.0;
+            objc_setAssociatedObject(view, &LIUpdatingAlphaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    } else if (original) {
+        objc_setAssociatedObject(view, &LISuppressedAlphaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, &LIUpdatingAlphaKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        view.alpha = original.doubleValue;
+        objc_setAssociatedObject(view, &LIUpdatingAlphaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, origKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+static uint64_t LIReadyState(void) {
+    static int token = -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        int t = -1;
+        if (notify_register_check(LI_ISLAND_BACKBOARD_READY_STATE, &t) == NOTIFY_STATUS_OK) token = t;
+    });
+    if (token < 0) return LI_ISLAND_READY_OFF;
+    uint64_t state = LI_ISLAND_READY_OFF;
+    if (notify_get_state(token, &state) != NOTIFY_STATUS_OK) return LI_ISLAND_READY_OFF;
+    return state;
+}
+
+static NSHashTable<UIView *> *LISeen(void) {
+    static NSHashTable<UIView *> *seen;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ seen = [NSHashTable weakObjectsHashTable]; });
+    return seen;
+}
+
+static void LIRestoreBinding(LIIslandBinding *binding) {
+    if (!binding) return;
+    CALayer *layer = binding.backdrop;
+    if (layer && LIAssociatedBinding(layer, &LILayerBindingKey) == binding) {
+        LISetWeakBinding(layer, &LILayerBindingKey, nil);
+    }
+    if (binding.active && layer) {
+        binding.applying = YES;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        @try {
+            layer.filters = binding.originalFilters;
+            LIRestoreConfiguration(layer, binding.originalConfiguration);
+        } @catch (__unused NSException *exception) {}
+        @finally {
+            [CATransaction commit];
+            binding.applying = NO;
+        }
+    }
+    binding.active = NO;
+    binding.cachedFilter = nil;
+    binding.filterName = nil;
+    binding.packed = 0;
+    if (binding.backdropView) {
+        binding.backdropView.hidden = YES;
+        [binding.backdropView removeFromSuperview];
+        binding.backdropView = nil;
+    }
+    binding.backdrop = nil;
+}
+
+static void LIRefreshContainer(UIView *container) {
+    if (!container || !LIBlackFillIvar || !LIGainMapIvar) return;
+    if (![NSThread isMainThread]) {
+        __weak UIView *weakContainer = container;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIView *live = weakContainer;
+            if (live) LIRefreshContainer(live);
+        });
+        return;
+    }
+    [LISeen() addObject:container];
+
+    UIView *fill = (UIView *)object_getIvar(container, LIBlackFillIvar);
+    UIView *gainMap = (UIView *)object_getIvar(container, LIGainMapIvar);
+    if (!fill || !gainMap) return;
+
+    uint64_t ready = LIReadyState();
+    BOOL expanded = (ready != LI_ISLAND_READY_OFF) && LIIsExpandedNowPlaying(container);
+
+    LIIslandBinding *binding = objc_getAssociatedObject(container, &LIBindingKey);
+    if (!expanded) {
+        LISetBackgroundTransparent(gainMap, &LIGainMapOriginalAlphaKey, NO);
+        LISetBackgroundTransparent(fill, &LIBlackFillOriginalAlphaKey, NO);
+        if (binding) {
+            LIRestoreBinding(binding);
+            objc_setAssociatedObject(container, &LIBindingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return;
+    }
+
+    if (!binding) {
+        int slot = LIIslandAcquireSlot(LIUsedSlots, LI_ISLAND_MAX_SLOTS);
+        if (slot < 0) return;
+        binding = [LIIslandBinding new];
+        binding.slot = (uint32_t)slot;
+        binding.container = container;
+        binding.groupName = [NSString stringWithFormat:@"com.ning.liquidislandmusic.slot.%u", binding.slot];
+        char stateName[128];
+        snprintf(stateName, sizeof(stateName), LI_ISLAND_STATE_SLOT_PREFIX "%u", binding.slot);
+        int token = -1;
+        if (notify_register_check(stateName, &token) == NOTIFY_STATUS_OK) binding.token = token;
+        objc_setAssociatedObject(container, &LIBindingKey, binding, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    if (!binding.backdropView) {
+        LIIslandBackdropView *bv = [[LIIslandBackdropView alloc] initWithFrame:container.bounds];
+        bv.userInteractionEnabled = NO;
+        bv.backgroundColor = UIColor.clearColor;
+        bv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        bv.layer.cornerCurve = kCACornerCurveContinuous;
+        bv.layer.masksToBounds = YES;
+        binding.backdropView = bv;
+        binding.backdrop = bv.layer;
+        binding.originalFilters = bv.layer.filters;
+        binding.originalConfiguration = LICopyConfiguration(bv.layer);
+        binding.needsConfigSync = YES;
+        LISetWeakBinding(bv.layer, &LILayerBindingKey, binding);
+    }
+
+    LIIslandBackdropView *bv = binding.backdropView;
+    if (bv.superview != container) {
+        [container insertSubview:bv atIndex:0];
+    } else if (container.subviews.firstObject != bv) {
+        [container sendSubviewToBack:bv];
+    }
+
+    CGRect bounds = container.bounds;
+    CGFloat radius = LIResolveCornerRadius(container, fill, gainMap);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!CGRectEqualToRect(bv.frame, bounds)) bv.frame = bounds;
+    if (fabs(bv.layer.cornerRadius - radius) > 0.1) bv.layer.cornerRadius = radius;
+    if (bv.hidden) bv.hidden = NO;
+    [CATransaction commit];
+
+    CGFloat scale = container.window.screen.scale;
+    if (!isfinite(scale) || scale < 1.0) scale = UIScreen.mainScreen.scale;
+    // Dynamic Island Now Playing content is always light-on-dark; keep dark glass optics
+    // so album artwork, titles, waveform and controls stay crisp over any wallpaper/app.
+    uint64_t packed = LIIslandPackGeometryState((float)CGRectGetWidth(bounds),
+                                                (float)CGRectGetHeight(bounds),
+                                                (float)radius,
+                                                (float)scale,
+                                                true,
+                                                false);
+    if (packed == 0ULL) return;
+
+    BOOL geometryChanged = (packed != binding.packed);
+    if (geometryChanged && binding.token >= 0) {
+        notify_set_state(binding.token, packed);
+        char stateName[128];
+        snprintf(stateName, sizeof(stateName), LI_ISLAND_STATE_SLOT_PREFIX "%u", binding.slot);
+        notify_post(stateName);
+        binding.packed = packed;
+        binding.variant ^= 1U;
+    }
+
+    BOOL probe = (ready == LI_ISLAND_READY_PROBE_FALLBACK);
+    NSString *filterName = [NSString stringWithFormat:@"%s%u.dark.v%u",
+                            LI_ISLAND_FILTER_PREFIX, binding.slot, (unsigned)binding.variant];
+    if (LIApply(binding, filterName, probe)) {
+        LISetBackgroundTransparent(gainMap, &LIGainMapOriginalAlphaKey, YES);
+        LISetBackgroundTransparent(fill, &LIBlackFillOriginalAlphaKey, YES);
+    }
+}
+
+static void LITickAll(void) {
+    for (UIView *view in [LISeen() allObjects]) {
+        LIRefreshContainer(view);
+    }
+}
+
+static IMP LIOriginalContainerLayout = NULL;
+static IMP LIOriginalContainerWindow = NULL;
+static IMP LIOriginalContainerTraits = NULL;
+static Class LIContainerClass = Nil;
+
+static void LIContainerLayoutHook(UIView *selfView, SEL _cmd) {
+    if (LIOriginalContainerLayout) ((void (*)(id, SEL))LIOriginalContainerLayout)(selfView, _cmd);
+    LIRefreshContainer(selfView);
+}
+
+static void LIContainerWindowHook(UIView *selfView, SEL _cmd) {
+    if (LIOriginalContainerWindow) ((void (*)(id, SEL))LIOriginalContainerWindow)(selfView, _cmd);
+    LIRefreshContainer(selfView);
+}
+
+static void LIContainerTraitsHook(UIView *selfView, SEL _cmd, UITraitCollection *previous) {
+    if (LIOriginalContainerTraits) ((void (*)(id, SEL, id))LIOriginalContainerTraits)(selfView, _cmd, previous);
+    LIIslandBinding *binding = objc_getAssociatedObject(selfView, &LIBindingKey);
+    if (binding) binding.needsConfigSync = YES;
+    LIRefreshContainer(selfView);
+}
+
+static void LIInstallContainerHooks(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    Class cls = NSClassFromString(@"SBSystemApertureContainerView");
+    if (!cls || cls == UIView.class || ![cls isSubclassOfClass:UIView.class]) return;
+    if (!class_getInstanceMethod(cls, @selector(layoutSubviews)) ||
+        !class_getInstanceMethod(cls, LIElementViewControllerSelector())) return;
+
+    Ivar blackFill = class_getInstanceVariable(cls, "_blobEnablingBlackFillView");
+    Ivar gainMap = class_getInstanceVariable(cls, "_gainMapView");
+    if (!blackFill || !gainMap) return;
+    const char *fillEnc = ivar_getTypeEncoding(blackFill);
+    const char *gainEnc = ivar_getTypeEncoding(gainMap);
+    if (!fillEnc || fillEnc[0] != '@' || !gainEnc || gainEnc[0] != '@') return;
+
+    LIBlackFillIvar = blackFill;
+    LIGainMapIvar = gainMap;
+    LIContainerClass = cls;
+
+    SEL selectors[3] = {@selector(layoutSubviews), @selector(didMoveToWindow), @selector(traitCollectionDidChange:)};
+    unsigned argCounts[3] = {2, 2, 3};
+    IMP replacements[3] = {(IMP)LIContainerLayoutHook, (IMP)LIContainerWindowHook, (IMP)LIContainerTraitsHook};
+    IMP *originals[3] = {&LIOriginalContainerLayout, &LIOriginalContainerWindow, &LIOriginalContainerTraits};
+
+    for (unsigned i = 0; i < 3; ++i) {
+        Method m = class_getInstanceMethod(cls, selectors[i]);
+        if (!LISignature(m, argCounts[i])) continue;
+        class_addMethod(cls, selectors[i], method_getImplementation(m), method_getTypeEncoding(m));
+        unsigned count = 0;
+        Method *owned = class_copyMethodList(cls, &count);
+        Method local = NULL;
+        for (unsigned j = 0; j < count; ++j) {
+            if (method_getName(owned[j]) == selectors[i]) local = owned[j];
+        }
+        free(owned);
+        if (!local) continue;
+        *originals[i] = method_setImplementation(local, replacements[i]);
+    }
+    if (LIOriginalContainerLayout) installed = YES;
+}
+
+static void LIScanView(UIView *view, NSUInteger *budget) {
+    if (!view || !*budget) return;
+    --*budget;
+    if (LIContainerClass && [view isKindOfClass:LIContainerClass]) {
+        LIRefreshContainer(view);
+    }
+    for (UIView *child in view.subviews) {
+        LIScanView(child, budget);
+    }
+}
+
+static void LIBackboardStateChanged(CFNotificationCenterRef center, void *observer, CFStringRef name,
+                                    const void *object, CFDictionaryRef info) {
+    (void)center; (void)observer; (void)name; (void)object; (void)info;
+    dispatch_async(dispatch_get_main_queue(), ^{ LITickAll(); });
+}
+
+__attribute__((constructor)) static void LIIslandMusicInitialize(void) {
+    @autoreleasepool {
+        NSBundle *bundle = NSBundle.mainBundle;
+        if (![bundle.bundleIdentifier isEqualToString:@"com.apple.springboard"] ||
+            ![bundle.executablePath.lastPathComponent isEqualToString:@"SpringBoard"]) return;
+
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            if ([NSThread isMainThread]) {
+                LIInstallLayerHook();
+                LIInstallContainerHooks();
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LIInstallLayerHook();
+                LIInstallContainerHooks();
+
+                CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
+                CFNotificationCenterAddObserver(center, NULL, LIBackboardStateChanged,
+                                                CFSTR(LI_ISLAND_BACKBOARD_READY_NOTIFY), NULL,
+                                                CFNotificationSuspensionBehaviorDeliverImmediately);
+                CFNotificationCenterAddObserver(center, NULL, LIBackboardStateChanged,
+                                                CFSTR(LI_ISLAND_BACKBOARD_SAFEMODE_NOTIFY), NULL,
+                                                CFNotificationSuspensionBehaviorDeliverImmediately);
+                CFNotificationCenterAddObserver(center, NULL, LIBackboardStateChanged,
+                                                CFSTR("com.apple.springboard.lockstate"), NULL,
+                                                CFNotificationSuspensionBehaviorDeliverImmediately);
+                [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                                object:nil
+                                                                 queue:nil
+                                                            usingBlock:^(__unused NSNotification *note) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ LITickAll(); });
+                }];
+
+                NSUInteger budget = 8000;
+                for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                    if (![scene isKindOfClass:UIWindowScene.class]) continue;
+                    for (UIWindow *win in ((UIWindowScene *)scene).windows) {
+                        LIScanView(win, &budget);
+                    }
+                }
+            });
+        });
+    }
+}

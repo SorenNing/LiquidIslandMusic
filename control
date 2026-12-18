@@ -1,0 +1,10 @@
+Package: com.ning.liquidislandmusic
+Name: Island Music 27
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Dynamic Island expanded Now Playing liquid glass panel powered by Theseus Clear Metal refraction engine (ported from Folder 27 0.1.18).
+Depends: mobilesubstrate, firmware (>= 17.0)
+Section: Tweaks
+Maintainer: Ning
+Author: Ning
+Tag: purpose::extension
