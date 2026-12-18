@@ -500,8 +500,8 @@ void LITheseusBuildClearParams(float widthPx,
     float coarseSigmaPt = hypotf(fullSigmaPt * kClearCoarseShare, kBlurSoftnessPt);
     float dropShadowSigmaPt = 0.699f * fminf(fmaxf(4.0f + (shortSidePt - 64.0f) * 5.0f / 24.0f, 4.0f), 24.0f);
 
-    float innerAmountPt = fminf(0.65f * shortSidePt, 60.0f);
-    float innerHeightPt = fminf(0.36f * shortSidePt, 20.0f);
+    float innerAmountPt = fminf(0.65f * shortSidePt, 56.0f);
+    float innerHeightPt = fminf(0.45f * shortSidePt, 42.0f);
     float outerAmountPt = fmaxf(16.0f, shortSidePt * 0.25f);
     float outerHeightPt = fmaxf(16.0f, shortSidePt * 0.2f);
 

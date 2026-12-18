@@ -17,11 +17,17 @@ static char LIBindingKey;
 static char LILayerBindingKey;
 static char LIBlackFillOriginalAlphaKey;
 static char LIGainMapOriginalAlphaKey;
+static char LIChromeOriginalAlphaKey;
+static char LIBorderOriginalWidthKey;
+static char LIPatchOriginalBgColorKey;
+static char LIPatchOriginalLayerBgKey;
+static char LIPatchOriginalOpaqueKey;
 static char LISuppressedAlphaKey;
 static char LIUpdatingAlphaKey;
 
 static Ivar LIBlackFillIvar = NULL;
 static Ivar LIGainMapIvar = NULL;
+static Ivar LIKeyLineIvar = NULL;
 
 @class LIIslandBinding;
 @class LIIslandBackdropView;
@@ -36,10 +42,12 @@ static SEL LIContinuousCornerRadiusSelector(void);
 static SEL LIElementViewControllerSelector(void);
 static SEL LIElementViewProviderSelector(void);
 static SEL LIElementIdentifierSelector(void);
+static SEL LIActiveLayoutModeSelector(void);
 static id LISendObject(id object, SEL selector);
 static BOOL LISignature(Method method, unsigned count);
 static BOOL LIIsNowPlayingContainer(UIView *container);
 static BOOL LIIsExpandedNowPlaying(UIView *container);
+static CGFloat LIReadLayerCornerRadius(CALayer *layer);
 static CGFloat LIResolveCornerRadius(UIView *container, UIView *fill, UIView *gainMap);
 static LIIslandBinding *LIAssociatedBinding(id object, const void *key);
 static void LISetWeakBinding(id object, const void *key, LIIslandBinding *binding);
@@ -52,6 +60,15 @@ static BOOL LIApply(LIIslandBinding *binding, NSString *name, BOOL probe);
 static void LIInstallLayerHook(void);
 static void LIInstallAlphaLockForClass(Class cls);
 static void LISetBackgroundTransparent(UIView *view, const void *origKey, BOOL transparent);
+static BOOL LIIsNearBlackColor(UIColor *color);
+static BOOL LIIsNearBlackCGColor(CGColorRef cg);
+static void LISuppressLayerBorder(CALayer *layer, LIIslandBinding *binding);
+static void LISuppressChromeViews(UIView *container, UIView *fill, UIView *gainMap, LIIslandBinding *binding);
+static void LIClearBlackPatchView(UIView *view, LIIslandBinding *binding);
+static void LIClearNowPlayingBlackPatchesWalk(UIView *view, UIView *backdropView, UIView *fill, UIView *gainMap,
+                                              LIIslandBinding *binding, BOOL inWaveform, NSUInteger depth, NSUInteger *budget);
+static void LIClearNowPlayingBlackPatches(UIView *container, UIView *fill, UIView *gainMap, LIIslandBinding *binding);
+static void LIRestoreChromeAndPatches(LIIslandBinding *binding);
 static uint64_t LIReadyState(void);
 static NSHashTable<UIView *> *LISeen(void);
 static void LIRestoreBinding(LIIslandBinding *binding);
@@ -123,6 +140,13 @@ static SEL LIElementIdentifierSelector(void) {
     return sel;
 }
 
+static SEL LIActiveLayoutModeSelector(void) {
+    static SEL sel;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sel = NSSelectorFromString(@"activeLayoutMode"); });
+    return sel;
+}
+
 static id LISendObject(id object, SEL selector) {
     if (!object || !selector || ![object respondsToSelector:selector]) return nil;
     return ((id (*)(id, SEL))objc_msgSend)(object, selector);
@@ -143,9 +167,20 @@ static BOOL LIIsNowPlayingContainer(UIView *container) {
 
 static BOOL LIIsExpandedNowPlaying(UIView *container) {
     if (!container || !container.window || container.hidden) return NO;
+    if (!LIIsNowPlayingContainer(container)) return NO;
+    id controller = LISendObject(container, LIElementViewControllerSelector());
+    SEL modeSel = LIActiveLayoutModeSelector();
+    if (controller && [controller respondsToSelector:modeSel]) {
+        NSInteger mode = ((NSInteger (*)(id, SEL))objc_msgSend)(controller, modeSel);
+        // SBUISystemApertureLayoutModeCustom (expanded) == 4: activate at frame 0 to eliminate black flash.
+        if (mode == 4) {
+            CGRect bounds = container.bounds;
+            return CGRectGetWidth(bounds) > 40.0 && CGRectGetHeight(bounds) > 30.0;
+        }
+        return NO;
+    }
     CGRect bounds = container.bounds;
-    if (CGRectGetWidth(bounds) <= 300.0 || CGRectGetHeight(bounds) <= 150.0) return NO;
-    return LIIsNowPlayingContainer(container);
+    return CGRectGetWidth(bounds) > 240.0 && CGRectGetHeight(bounds) > 72.0;
 }
 
 static CGFloat LIReadLayerCornerRadius(CALayer *layer) {
@@ -195,6 +230,9 @@ static CGFloat LIResolveCornerRadius(UIView *container, UIView *fill, UIView *ga
 @property(nonatomic, strong) id cachedFilter;
 @property(nonatomic, copy) NSArray *originalFilters;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, id> *originalConfiguration;
+@property(nonatomic, strong) NSHashTable<UIView *> *suppressedChromeViews;
+@property(nonatomic, strong) NSHashTable<CALayer *> *suppressedBorderLayers;
+@property(nonatomic, strong) NSHashTable<UIView *> *clearedPatchViews;
 @end
 
 @interface LIWeakBinding : NSObject
@@ -252,6 +290,9 @@ static void LIRestoreConfiguration(CALayer *layer, NSDictionary *configuration) 
     if (self) {
         _slot = UINT32_MAX;
         _token = -1;
+        _suppressedChromeViews = [NSHashTable weakObjectsHashTable];
+        _suppressedBorderLayers = [NSHashTable weakObjectsHashTable];
+        _clearedPatchViews = [NSHashTable weakObjectsHashTable];
     }
     return self;
 }
@@ -571,6 +612,9 @@ static void LIHookedSetAlpha(UIView *selfView, SEL _cmd, CGFloat alpha) {
         if (objc_getAssociatedObject(selfView, &LIGainMapOriginalAlphaKey)) {
             objc_setAssociatedObject(selfView, &LIGainMapOriginalAlphaKey, @(alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        if (objc_getAssociatedObject(selfView, &LIChromeOriginalAlphaKey)) {
+            objc_setAssociatedObject(selfView, &LIChromeOriginalAlphaKey, @(alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         effectiveAlpha = 0.0;
     }
     Class cls = object_getClass(selfView);
@@ -632,6 +676,189 @@ static void LISetBackgroundTransparent(UIView *view, const void *origKey, BOOL t
     }
 }
 
+static BOOL LIIsNearBlackColor(UIColor *color) {
+    if (!color) return NO;
+    CGFloat r = 0.0, g = 0.0, b = 0.0, a = 0.0;
+    if ([color getRed:&r green:&g blue:&b alpha:&a]) {
+        return a > 0.5 && r < 0.08 && g < 0.08 && b < 0.08;
+    }
+    CGFloat w = 0.0;
+    if ([color getWhite:&w alpha:&a]) {
+        return a > 0.5 && w < 0.08;
+    }
+    return NO;
+}
+
+static BOOL LIIsNearBlackCGColor(CGColorRef cg) {
+    if (!cg) return NO;
+    return LIIsNearBlackColor([UIColor colorWithCGColor:cg]);
+}
+
+static void LISuppressLayerBorder(CALayer *layer, LIIslandBinding *binding) {
+    if (!layer || !binding) return;
+    if (layer.borderWidth > 0.01) {
+        if (!objc_getAssociatedObject(layer, &LIBorderOriginalWidthKey)) {
+            objc_setAssociatedObject(layer, &LIBorderOriginalWidthKey, @(layer.borderWidth), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        [binding.suppressedBorderLayers addObject:layer];
+        layer.borderWidth = 0.0;
+    }
+}
+
+static void LISuppressChromeViews(UIView *container, UIView *fill, UIView *gainMap, LIIslandBinding *binding) {
+    if (!container || !binding) return;
+    LISuppressLayerBorder(container.layer, binding);
+
+    // Explicitly suppress _keyLineView if present on SBSystemApertureContainerView.
+    if (LIKeyLineIvar) {
+        id kv = object_getIvar(container, LIKeyLineIvar);
+        if ([kv isKindOfClass:UIView.class] && kv != binding.backdropView) {
+            UIView *keyLine = (UIView *)kv;
+            LISetBackgroundTransparent(keyLine, &LIChromeOriginalAlphaKey, YES);
+            [binding.suppressedChromeViews addObject:keyLine];
+            LISuppressLayerBorder(keyLine.layer, binding);
+        }
+    }
+
+    CGRect cBounds = container.bounds;
+    for (UIView *sub in container.subviews) {
+        if (!sub || sub == binding.backdropView || sub == fill || sub == gainMap) continue;
+        NSString *clsName = NSStringFromClass(object_getClass(sub)) ?: @"";
+        BOOL looksLikeKeyLine =
+            [clsName rangeOfString:@"KeyLine" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [clsName rangeOfString:@"Border" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [clsName rangeOfString:@"Stroke" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [clsName rangeOfString:@"Outline" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        if (looksLikeKeyLine) {
+            LISetBackgroundTransparent(sub, &LIChromeOriginalAlphaKey, YES);
+            [binding.suppressedChromeViews addObject:sub];
+            LISuppressLayerBorder(sub.layer, binding);
+            continue;
+        }
+        // Any full-size decorative sibling subview carrying a layer border (e.g. 1pt black frame).
+        if (fabs(CGRectGetWidth(sub.frame) - CGRectGetWidth(cBounds)) < 12.0 &&
+            fabs(CGRectGetHeight(sub.frame) - CGRectGetHeight(cBounds)) < 12.0) {
+            LISuppressLayerBorder(sub.layer, binding);
+            for (CALayer *subLayer in sub.layer.sublayers) {
+                if (fabs(CGRectGetWidth(subLayer.frame) - CGRectGetWidth(cBounds)) < 12.0 &&
+                    fabs(CGRectGetHeight(subLayer.frame) - CGRectGetHeight(cBounds)) < 12.0) {
+                    LISuppressLayerBorder(subLayer, binding);
+                }
+            }
+        }
+    }
+    for (CALayer *subLayer in container.layer.sublayers) {
+        if (subLayer == binding.backdrop) continue;
+        if (fabs(CGRectGetWidth(subLayer.frame) - CGRectGetWidth(cBounds)) < 12.0 &&
+            fabs(CGRectGetHeight(subLayer.frame) - CGRectGetHeight(cBounds)) < 12.0) {
+            LISuppressLayerBorder(subLayer, binding);
+        }
+    }
+}
+
+static void LIClearBlackPatchView(UIView *view, LIIslandBinding *binding) {
+    if (!view || !binding) return;
+    BOOL changed = NO;
+    if (LIIsNearBlackColor(view.backgroundColor)) {
+        if (!objc_getAssociatedObject(view, &LIPatchOriginalBgColorKey)) {
+            objc_setAssociatedObject(view, &LIPatchOriginalBgColorKey, view.backgroundColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        view.backgroundColor = UIColor.clearColor;
+        changed = YES;
+    }
+    if (LIIsNearBlackCGColor(view.layer.backgroundColor)) {
+        if (!objc_getAssociatedObject(view, &LIPatchOriginalLayerBgKey)) {
+            objc_setAssociatedObject(view, &LIPatchOriginalLayerBgKey,
+                                     [UIColor colorWithCGColor:view.layer.backgroundColor],
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        view.layer.backgroundColor = UIColor.clearColor.CGColor;
+        changed = YES;
+    }
+    if (changed) {
+        if (!objc_getAssociatedObject(view, &LIPatchOriginalOpaqueKey)) {
+            objc_setAssociatedObject(view, &LIPatchOriginalOpaqueKey, @(view.opaque), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        view.opaque = NO;
+        [binding.clearedPatchViews addObject:view];
+    }
+}
+
+static void LIClearNowPlayingBlackPatchesWalk(UIView *view, UIView *backdropView, UIView *fill, UIView *gainMap,
+                                              LIIslandBinding *binding, BOOL inWaveform, NSUInteger depth, NSUInteger *budget) {
+    if (!view || !*budget || depth > 14) return;
+    if (view == backdropView || view == fill || view == gainMap) return;
+    --*budget;
+
+    NSString *clsName = NSStringFromClass(object_getClass(view)) ?: @"";
+    BOOL isWaveformNode = inWaveform ||
+        [clsName rangeOfString:@"Waveform" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [clsName rangeOfString:@"Equalizer" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [clsName rangeOfString:@"Visualizer" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [clsName rangeOfString:@"PackageView" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [clsName rangeOfString:@"CAPackage" options:NSCaseInsensitiveSearch].location != NSNotFound;
+
+    // Never touch album artwork UIImageView or text labels.
+    BOOL isImageWithContent = [view isKindOfClass:UIImageView.class] && ((UIImageView *)view).image != nil;
+    BOOL isLabel = [view isKindOfClass:UILabel.class];
+    if (!isImageWithContent && !isLabel) {
+        CGFloat w = CGRectGetWidth(view.bounds);
+        CGFloat h = CGRectGetHeight(view.bounds);
+        BOOL isTinyBar = (w < 6.0 || h < 6.0);
+        if (!isTinyBar && (isWaveformNode || (w >= 14.0 && h >= 14.0 && w <= 90.0 && h <= 90.0))) {
+            LIClearBlackPatchView(view, binding);
+        }
+    }
+
+    for (UIView *child in view.subviews) {
+        LIClearNowPlayingBlackPatchesWalk(child, backdropView, fill, gainMap, binding, isWaveformNode, depth + 1, budget);
+    }
+}
+
+static void LIClearNowPlayingBlackPatches(UIView *container, UIView *fill, UIView *gainMap, LIIslandBinding *binding) {
+    if (!container || !binding) return;
+    NSUInteger budget = 256;
+    for (UIView *sub in container.subviews) {
+        LIClearNowPlayingBlackPatchesWalk(sub, binding.backdropView, fill, gainMap, binding, NO, 0, &budget);
+    }
+}
+
+static void LIRestoreChromeAndPatches(LIIslandBinding *binding) {
+    if (!binding) return;
+    for (UIView *v in [binding.suppressedChromeViews allObjects]) {
+        LISetBackgroundTransparent(v, &LIChromeOriginalAlphaKey, NO);
+    }
+    [binding.suppressedChromeViews removeAllObjects];
+
+    for (CALayer *layer in [binding.suppressedBorderLayers allObjects]) {
+        NSNumber *origW = objc_getAssociatedObject(layer, &LIBorderOriginalWidthKey);
+        if (origW) {
+            layer.borderWidth = origW.doubleValue;
+            objc_setAssociatedObject(layer, &LIBorderOriginalWidthKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    [binding.suppressedBorderLayers removeAllObjects];
+
+    for (UIView *v in [binding.clearedPatchViews allObjects]) {
+        UIColor *origBg = objc_getAssociatedObject(v, &LIPatchOriginalBgColorKey);
+        if (origBg) {
+            v.backgroundColor = origBg;
+            objc_setAssociatedObject(v, &LIPatchOriginalBgColorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        UIColor *origLayerBg = objc_getAssociatedObject(v, &LIPatchOriginalLayerBgKey);
+        if (origLayerBg) {
+            v.layer.backgroundColor = origLayerBg.CGColor;
+            objc_setAssociatedObject(v, &LIPatchOriginalLayerBgKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        NSNumber *origOpaque = objc_getAssociatedObject(v, &LIPatchOriginalOpaqueKey);
+        if (origOpaque) {
+            v.opaque = origOpaque.boolValue;
+            objc_setAssociatedObject(v, &LIPatchOriginalOpaqueKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    [binding.clearedPatchViews removeAllObjects];
+}
+
 static uint64_t LIReadyState(void) {
     static int token = -1;
     static dispatch_once_t once;
@@ -654,6 +881,7 @@ static NSHashTable<UIView *> *LISeen(void) {
 
 static void LIRestoreBinding(LIIslandBinding *binding) {
     if (!binding) return;
+    LIRestoreChromeAndPatches(binding);
     CALayer *layer = binding.backdrop;
     if (layer && LIAssociatedBinding(layer, &LILayerBindingKey) == binding) {
         LISetWeakBinding(layer, &LILayerBindingKey, nil);
@@ -786,6 +1014,8 @@ static void LIRefreshContainer(UIView *container) {
     if (LIApply(binding, filterName, probe)) {
         LISetBackgroundTransparent(gainMap, &LIGainMapOriginalAlphaKey, YES);
         LISetBackgroundTransparent(fill, &LIBlackFillOriginalAlphaKey, YES);
+        LISuppressChromeViews(container, fill, gainMap, binding);
+        LIClearNowPlayingBlackPatches(container, fill, gainMap, binding);
     }
 }
 
@@ -834,6 +1064,11 @@ static void LIInstallContainerHooks(void) {
 
     LIBlackFillIvar = blackFill;
     LIGainMapIvar = gainMap;
+    Ivar keyLine = class_getInstanceVariable(cls, "_keyLineView");
+    if (keyLine) {
+        const char *klEnc = ivar_getTypeEncoding(keyLine);
+        if (klEnc && klEnc[0] == '@') LIKeyLineIvar = keyLine;
+    }
     LIContainerClass = cls;
 
     SEL selectors[3] = {@selector(layoutSubviews), @selector(didMoveToWindow), @selector(traitCollectionDidChange:)};

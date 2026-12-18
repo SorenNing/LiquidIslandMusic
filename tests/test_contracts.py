@@ -71,11 +71,12 @@ def check_shader_lighting():
         out = Path(td) / 'TheseusIsland.metal'
         proof = mod.build(out)
         text = out.read_text()
-        assert proof['patchSites'] == 9, f'Unexpected patchSites: {proof["patchSites"]}'
+        assert proof['patchSites'] == 10, f'Unexpected patchSites: {proof["patchSites"]}'
         assert 'liIslandEdgeAmplitude' in text
         assert 'liVisibleSize' in text
+        assert 'liDomeOff' in text
         assert 'gfFolderEdgeAmplitude' not in text
-    print(f'[OK] shader lighting transform verified (9 patch sites, vendorSHA={proof["vendorSHA256"][:12]})')
+    print(f'[OK] shader lighting transform verified (10 patch sites, vendorSHA={proof["vendorSHA256"][:12]})')
 
 
 def check_control_metadata():

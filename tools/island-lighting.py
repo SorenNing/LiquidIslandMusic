@@ -40,6 +40,13 @@ OPAQUE_OUTSIDE_BEFORE = '            color = half4(0.0h, 0.0h, 0.0h, half(shade)
 OPAQUE_OUTSIDE_AFTER = '''            float3 outsideBackdrop = float3(sourceTexture.sample(textureSampler, in.texCoord).rgb) * (1.0 - shade);
             color = half4(half3(clamp(outsideBackdrop, 0.0, 1.0)), 1.0h);'''
 
+FULL_REFRACT_BEFORE = '''                    float2 z = nativeGlass
+                        ? q - ng * innerOff'''
+FULL_REFRACT_AFTER = '''                    float2 liRel = (q - scaledCenter) / max(warpHalf, float2(1.0));
+                    float2 liDomeOff = liRel * (0.65 + 0.35 * clamp(dot(liRel, liRel), 0.0, 1.5)) * (min(warpHalf.x, warpHalf.y) * 0.22 * share);
+                    float2 z = nativeGlass
+                        ? q - ng * innerOff - liDomeOff'''
+
 PATCHES = (
     ('    float2 pixelPos = in.texCoord * params.viewSize;',
      '    bool liClipped = params.lens26.x <= 0.5 && params.lens26Blue1.z > 0.5;\n'
@@ -56,6 +63,7 @@ PATCHES = (
      GLOW_COMPOSITE, 1),
     (OPAQUE_FEATHER_BEFORE, OPAQUE_FEATHER_AFTER, 1),
     (OPAQUE_OUTSIDE_BEFORE, OPAQUE_OUTSIDE_AFTER, 1),
+    (FULL_REFRACT_BEFORE, FULL_REFRACT_AFTER, 1),
 )
 
 
