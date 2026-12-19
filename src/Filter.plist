@@ -7,6 +7,8 @@
 		<key>Bundles</key>
 		<array>
 			<string>com.apple.springboard</string>
+			<string>com.apple.MediaRemoteUI</string>
+			<string>com.apple.MediaRemoteUIService</string>
 		</array>
 	</dict>
 </dict>

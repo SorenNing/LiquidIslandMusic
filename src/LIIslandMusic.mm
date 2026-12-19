@@ -25,6 +25,8 @@ static char LIPatchOriginalOpaqueKey;
 static char LIPatchOriginalLayerOpacityKey;
 static char LISuppressedAlphaKey;
 static char LIUpdatingAlphaKey;
+static char LIOriginalHiddenKey;
+static char LIViewLockKey;
 
 static Ivar LIBlackFillIvar = NULL;
 static Ivar LIGainMapIvar = NULL;
@@ -46,7 +48,6 @@ static SEL LIElementViewControllerSelector(void);
 static SEL LIElementViewProviderSelector(void);
 static SEL LIElementIdentifierSelector(void);
 static SEL LILayoutModeSelector(void);
-static SEL LIPreferredLayoutModeSelector(void);
 static SEL LINotInCustomLayoutSelector(void);
 static id LISendObject(id object, SEL selector);
 static BOOL LISignature(Method method, unsigned count);
@@ -84,6 +85,9 @@ static void LIRefreshContainer(UIView *container);
 static void LITickAll(void);
 static void LIInstallContainerHooks(void);
 static void LIScanView(UIView *view, NSUInteger *budget);
+static void LIWriteWaveformDiagOnce(UIView *waveformView);
+static void LICleanMediaRemoteWaveformView(UIView *waveformView);
+static void LIInstallMediaRemoteUIHooks(void);
 
 static Class LIBackdropLayerClass(void) {
     static Class cls;
@@ -155,13 +159,6 @@ static SEL LILayoutModeSelector(void) {
     return sel;
 }
 
-static SEL LIPreferredLayoutModeSelector(void) {
-    static SEL sel;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ sel = NSSelectorFromString(@"preferredLayoutMode"); });
-    return sel;
-}
-
 static SEL LINotInCustomLayoutSelector(void) {
     static SEL sel;
     static dispatch_once_t once;
@@ -191,20 +188,20 @@ static BOOL LIIsExpandedNowPlaying(UIView *container) {
     if (!container || !container.window || container.hidden) return NO;
     if (!LIIsNowPlayingContainer(container)) return NO;
     CGRect bounds = container.bounds;
-    if (CGRectGetWidth(bounds) <= 40.0 || CGRectGetHeight(bounds) <= 30.0) return NO;
+    CGFloat w = CGRectGetWidth(bounds);
+    CGFloat h = CGRectGetHeight(bounds);
+    // Compact Dynamic Island Now Playing pill is ~125x36.7pt (or up to ~160x44pt with wide status).
+    // Strictly require bounds beyond the compact pill so the pill never steals a backboard slot,
+    // while both expand (frame 1 past pill) and collapse (until shrunk back to pill) stay glass.
+    if (w <= 165.0 && h <= 52.0) return NO;
+    if (w > 180.0 || h > 56.0) return YES;
 
     id controller = LISendObject(container, LIElementViewControllerSelector());
     if (controller) {
-        // SAUILayoutSpecifyingElementViewController: SAUILayoutModeCustom (expanded) == 3.
         SEL modeSel = LILayoutModeSelector();
         if ([controller respondsToSelector:modeSel]) {
             long long mode = ((long long (*)(id, SEL))objc_msgSend)(controller, modeSel);
             if (mode >= 3) return YES;
-        }
-        SEL prefSel = LIPreferredLayoutModeSelector();
-        if ([controller respondsToSelector:prefSel]) {
-            long long pref = ((long long (*)(id, SEL))objc_msgSend)(controller, prefSel);
-            if (pref >= 3) return YES;
         }
         SEL notCustomSel = LINotInCustomLayoutSelector();
         if ([controller respondsToSelector:notCustomSel]) {
@@ -212,7 +209,7 @@ static BOOL LIIsExpandedNowPlaying(UIView *container) {
             if (!notCustom) return YES;
         }
     }
-    return CGRectGetWidth(bounds) > 240.0 && CGRectGetHeight(bounds) > 72.0;
+    return NO;
 }
 
 static CGFloat LIReadLayerCornerRadius(CALayer *layer) {
@@ -686,6 +683,72 @@ static void LIInstallAlphaLockForClass(Class cls) {
     if (orig) map[key] = [NSValue valueWithPointer:(void *)orig];
 }
 
+@interface LIIslandViewLock : NSObject
+@property(nonatomic, assign) UIView *target;
+@property(nonatomic) BOOL locked;
+@property(nonatomic) BOOL applying;
+- (instancetype)initWithTarget:(UIView *)view;
+- (void)detach;
+@end
+
+@implementation LIIslandViewLock
+- (instancetype)initWithTarget:(UIView *)view {
+    self = [super init];
+    if (self && view) {
+        _target = view;
+        _locked = YES;
+        @try {
+            [view addObserver:self forKeyPath:@"alpha" options:NSKeyValueObservingOptionNew context:NULL];
+            [view addObserver:self forKeyPath:@"hidden" options:NSKeyValueObservingOptionNew context:NULL];
+        } @catch (__unused NSException *e) {}
+    }
+    return self;
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change context:(void *)context {
+    (void)change; (void)context;
+    if (!_locked || _applying || object != _target) return;
+    UIView *v = _target;
+    if (!v) return;
+    NSNumber *updating = objc_getAssociatedObject(v, &LIUpdatingAlphaKey);
+    if (updating.boolValue) return;
+    if ([keyPath isEqualToString:@"alpha"] && v.alpha > 0.001) {
+        _applying = YES;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [v.layer removeAnimationForKey:@"opacity"];
+        objc_setAssociatedObject(v, &LIUpdatingAlphaKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        v.alpha = 0.0;
+        objc_setAssociatedObject(v, &LIUpdatingAlphaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [CATransaction commit];
+        _applying = NO;
+    } else if ([keyPath isEqualToString:@"hidden"] && !v.hidden) {
+        _applying = YES;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [v.layer removeAnimationForKey:@"hidden"];
+        v.hidden = YES;
+        [CATransaction commit];
+        _applying = NO;
+    }
+}
+
+- (void)detach {
+    _locked = NO;
+    UIView *v = _target;
+    _target = nil;
+    if (v) {
+        @try { [v removeObserver:self forKeyPath:@"alpha"]; } @catch (__unused NSException *e) {}
+        @try { [v removeObserver:self forKeyPath:@"hidden"]; } @catch (__unused NSException *e) {}
+    }
+}
+
+- (void)dealloc {
+    [self detach];
+}
+@end
+
 static void LISetBackgroundTransparent(UIView *view, const void *origKey, BOOL transparent) {
     if (!view || ![view isKindOfClass:UIView.class]) return;
     LIInstallAlphaLockForClass(object_getClass(view));
@@ -695,18 +758,41 @@ static void LISetBackgroundTransparent(UIView *view, const void *origKey, BOOL t
             original = @(view.alpha);
             objc_setAssociatedObject(view, origKey, original, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
-        objc_setAssociatedObject(view, &LISuppressedAlphaKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (view.alpha != 0.0) {
-            objc_setAssociatedObject(view, &LIUpdatingAlphaKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            view.alpha = 0.0;
-            objc_setAssociatedObject(view, &LIUpdatingAlphaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!objc_getAssociatedObject(view, &LIOriginalHiddenKey)) {
+            objc_setAssociatedObject(view, &LIOriginalHiddenKey, @(view.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        objc_setAssociatedObject(view, &LISuppressedAlphaKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        LIIslandViewLock *lock = objc_getAssociatedObject(view, &LIViewLockKey);
+        if (!lock) {
+            lock = [[LIIslandViewLock alloc] initWithTarget:view];
+            objc_setAssociatedObject(view, &LIViewLockKey, lock, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [view.layer removeAnimationForKey:@"opacity"];
+        [view.layer removeAnimationForKey:@"hidden"];
+        objc_setAssociatedObject(view, &LIUpdatingAlphaKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (view.alpha != 0.0) view.alpha = 0.0;
+        if (!view.hidden) view.hidden = YES;
+        objc_setAssociatedObject(view, &LIUpdatingAlphaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [CATransaction commit];
     } else if (original) {
+        LIIslandViewLock *lock = objc_getAssociatedObject(view, &LIViewLockKey);
+        if (lock) {
+            [lock detach];
+            objc_setAssociatedObject(view, &LIViewLockKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         objc_setAssociatedObject(view, &LISuppressedAlphaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        NSNumber *origHidden = objc_getAssociatedObject(view, &LIOriginalHiddenKey);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         objc_setAssociatedObject(view, &LIUpdatingAlphaKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         view.alpha = original.doubleValue;
+        if (origHidden) view.hidden = origHidden.boolValue;
         objc_setAssociatedObject(view, &LIUpdatingAlphaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [CATransaction commit];
         objc_setAssociatedObject(view, origKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, &LIOriginalHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 }
 
@@ -1109,12 +1195,17 @@ static void LIRefreshContainer(UIView *container) {
 
     CGRect bounds = container.bounds;
     CGFloat radius = LIResolveCornerRadius(container, fill, gainMap);
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    if (!CGRectEqualToRect(bv.frame, bounds)) bv.frame = bounds;
-    if (fabs(bv.layer.cornerRadius - radius) > 0.1) bv.layer.cornerRadius = radius;
-    if (bv.hidden) bv.hidden = NO;
-    [CATransaction commit];
+    if (bv.hidden) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        bv.frame = bounds;
+        bv.layer.cornerRadius = radius;
+        bv.hidden = NO;
+        [CATransaction commit];
+    } else {
+        if (!CGRectEqualToRect(bv.frame, bounds)) bv.frame = bounds;
+        if (fabs(bv.layer.cornerRadius - radius) > 0.1) bv.layer.cornerRadius = radius;
+    }
 
     CGFloat scale = container.window.screen.scale;
     if (!isfinite(scale) || scale < 1.0) scale = UIScreen.mainScreen.scale;
@@ -1280,10 +1371,259 @@ static void LIBackboardStateChanged(CFNotificationCenterRef center, void *observ
     dispatch_async(dispatch_get_main_queue(), ^{ LITickAll(); });
 }
 
+static NSString *LIDescribeCGColor(CGColorRef cg) {
+    if (!cg) return @"nil";
+    UIColor *c = [UIColor colorWithCGColor:cg];
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if ([c getRed:&r green:&g blue:&b alpha:&a]) {
+        return [NSString stringWithFormat:@"rgba(%.2f,%.2f,%.2f,%.2f)", r, g, b, a];
+    }
+    CGFloat w = 0;
+    if ([c getWhite:&w alpha:&a]) {
+        return [NSString stringWithFormat:@"wa(%.2f,%.2f)", w, a];
+    }
+    return @"other";
+}
+
+static NSDictionary *LIDescribeLayerBrief(CALayer *layer, NSUInteger depth) {
+    if (!layer || depth > 3) return @{};
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    d[@"cls"] = NSStringFromClass(object_getClass(layer)) ?: @"";
+    d[@"bounds"] = NSStringFromCGRect(layer.bounds);
+    d[@"bg"] = LIDescribeCGColor(layer.backgroundColor);
+    d[@"opaque"] = @(layer.opaque);
+    d[@"opacity"] = @(layer.opacity);
+    d[@"hidden"] = @(layer.hidden);
+    d[@"hasMask"] = @(layer.mask != nil);
+    d[@"hasContents"] = @(layer.contents != nil);
+    if (layer.compositingFilter) d[@"compFilter"] = [layer.compositingFilter description];
+    if (layer.filters.count > 0) d[@"filterCount"] = @(layer.filters.count);
+    if (depth < 3 && layer.sublayers.count > 0) {
+        NSMutableArray *subs = [NSMutableArray array];
+        NSUInteger lim = MIN((NSUInteger)12, layer.sublayers.count);
+        for (NSUInteger i = 0; i < lim; ++i) {
+            [subs addObject:LIDescribeLayerBrief(layer.sublayers[i], depth + 1)];
+        }
+        d[@"sublayers"] = subs;
+    }
+    return d;
+}
+
+static void LIWriteWaveformDiagOnce(UIView *waveformView) {
+    static BOOL wrote = NO;
+    if (wrote || !waveformView) return;
+    if (CGRectGetWidth(waveformView.bounds) < 10.0) return;
+    wrote = YES;
+    @try {
+        NSMutableDictionary *info = [NSMutableDictionary dictionary];
+        info[@"bundle"] = NSBundle.mainBundle.bundleIdentifier ?: @"";
+        info[@"viewCls"] = NSStringFromClass(object_getClass(waveformView)) ?: @"";
+        info[@"bounds"] = NSStringFromCGRect(waveformView.bounds);
+        info[@"bg"] = LIDescribeCGColor(waveformView.backgroundColor.CGColor);
+        info[@"opaque"] = @(waveformView.opaque);
+        if (waveformView.superview) {
+            info[@"superCls"] = NSStringFromClass(object_getClass(waveformView.superview)) ?: @"";
+            info[@"superBg"] = LIDescribeCGColor(waveformView.superview.backgroundColor.CGColor);
+            info[@"superOpaque"] = @(waveformView.superview.opaque);
+            info[@"superLayerBg"] = LIDescribeCGColor(waveformView.superview.layer.backgroundColor);
+        }
+        info[@"layer"] = LIDescribeLayerBrief(waveformView.layer, 0);
+        NSArray<NSString *> *propNames = @[@"contentLayer", @"artworkLayer", @"artworkDimLayer", @"artworkLightenLayer", @"fallbackLayer"];
+        NSMutableDictionary *props = [NSMutableDictionary dictionary];
+        for (NSString *pn in propNames) {
+            id obj = LISendObject(waveformView, NSSelectorFromString(pn));
+            if ([obj isKindOfClass:CALayer.class]) {
+                props[pn] = LIDescribeLayerBrief((CALayer *)obj, 2);
+            }
+        }
+        info[@"props"] = props;
+        NSData *json = [NSJSONSerialization dataWithJSONObject:info options:NSJSONWritingPrettyPrinted error:nil];
+        if (json) {
+            [json writeToFile:@"/var/mobile/Library/Accessibility/li-waveform-diag.json" atomically:YES];
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+static void LIClearMediaRemoteLayer(CALayer *layer, BOOL forceHide) {
+    if (!layer) return;
+    if (layer.opaque) layer.opaque = NO;
+    if (LIIsNearBlackCGColor(layer.backgroundColor)) {
+        layer.backgroundColor = nil;
+    }
+    if (forceHide) {
+        if (!layer.hidden) layer.hidden = YES;
+        if (layer.opacity > 0.01f) layer.opacity = 0.0f;
+    }
+}
+
+static void LICleanMediaRemoteWaveformView(UIView *waveformView) {
+    if (!waveformView) return;
+    LIWriteWaveformDiagOnce(waveformView);
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+
+    // 1. Clear waveform view itself and up to 2 compact parent wrappers (e.g. MRUActivityAccessoryView).
+    UIView *cur = waveformView;
+    for (int up = 0; up < 3 && cur; ++up) {
+        CGFloat w = CGRectGetWidth(cur.bounds);
+        CGFloat h = CGRectGetHeight(cur.bounds);
+        if (up == 0 || (w > 10.0 && h > 10.0 && w <= 120.0 && h <= 120.0)) {
+            if (cur.opaque) cur.opaque = NO;
+            if (LIIsNearBlackColor(cur.backgroundColor)) cur.backgroundColor = UIColor.clearColor;
+            LIClearMediaRemoteLayer(cur.layer, NO);
+        }
+        cur = cur.superview;
+    }
+
+    // 2. Clear barsContainerView / barsView opaque or near-black background.
+    NSArray<NSString *> *subViewProps = @[@"barsContainerView", @"barsView"];
+    for (NSString *pn in subViewProps) {
+        id sv = LISendObject(waveformView, NSSelectorFromString(pn));
+        if ([sv isKindOfClass:UIView.class]) {
+            UIView *v = (UIView *)sv;
+            if (v.opaque) v.opaque = NO;
+            if (LIIsNearBlackColor(v.backgroundColor)) v.backgroundColor = UIColor.clearColor;
+            LIClearMediaRemoteLayer(v.layer, NO);
+        }
+    }
+
+    // 3. Clear MRUWaveformView pure CALayer properties (artworkDimLayer / fallbackLayer / contentLayer / artworkLayer).
+    id dimLayer = LISendObject(waveformView, NSSelectorFromString(@"artworkDimLayer"));
+    if ([dimLayer isKindOfClass:CALayer.class]) {
+        LIClearMediaRemoteLayer((CALayer *)dimLayer, YES);
+    }
+    NSArray<NSString *> *layerProps = @[@"contentLayer", @"artworkLayer", @"artworkLightenLayer", @"fallbackLayer"];
+    for (NSString *pn in layerProps) {
+        id obj = LISendObject(waveformView, NSSelectorFromString(pn));
+        if ([obj isKindOfClass:CALayer.class]) {
+            CALayer *l = (CALayer *)obj;
+            LIClearMediaRemoteLayer(l, NO);
+        }
+    }
+
+    // 4. Walk unmasked sublayers >= 12x12 to strip any opaque/near-black square backing while preserving thin bars.
+    NSMutableArray<CALayer *> *stack = [NSMutableArray array];
+    if (waveformView.layer.sublayers.count > 0) [stack addObjectsFromArray:waveformView.layer.sublayers];
+    NSUInteger budget = 64;
+    while (stack.count > 0 && budget > 0) {
+        CALayer *l = stack.lastObject;
+        [stack removeLastObject];
+        --budget;
+        CGFloat w = CGRectGetWidth(l.bounds);
+        CGFloat h = CGRectGetHeight(l.bounds);
+        if (w >= 12.0 && h >= 12.0) {
+            if (l.opaque) l.opaque = NO;
+            if (!l.mask && LIIsNearBlackCGColor(l.backgroundColor)) {
+                l.backgroundColor = nil;
+            }
+        }
+        if (l.sublayers.count > 0 && l.sublayers.count <= 24) {
+            [stack addObjectsFromArray:l.sublayers];
+        }
+    }
+
+    [CATransaction commit];
+}
+
+static IMP LIOriginalWaveformLayout = NULL;
+static IMP LIOriginalWaveformWindow = NULL;
+static IMP LIOriginalWaveformUpdateLayers = NULL;
+static IMP LIOriginalWaveformVisualStyle = NULL;
+static IMP LIOriginalWaveformArtworkFilters = NULL;
+
+static void LIWaveformLayoutHook(UIView *selfView, SEL _cmd) {
+    if (LIOriginalWaveformLayout) ((void (*)(id, SEL))LIOriginalWaveformLayout)(selfView, _cmd);
+    LICleanMediaRemoteWaveformView(selfView);
+}
+
+static void LIWaveformWindowHook(UIView *selfView, SEL _cmd) {
+    if (LIOriginalWaveformWindow) ((void (*)(id, SEL))LIOriginalWaveformWindow)(selfView, _cmd);
+    LICleanMediaRemoteWaveformView(selfView);
+}
+
+static void LIWaveformUpdateLayersHook(UIView *selfView, SEL _cmd) {
+    if (LIOriginalWaveformUpdateLayers) ((void (*)(id, SEL))LIOriginalWaveformUpdateLayers)(selfView, _cmd);
+    LICleanMediaRemoteWaveformView(selfView);
+}
+
+static void LIWaveformVisualStyleHook(UIView *selfView, SEL _cmd) {
+    if (LIOriginalWaveformVisualStyle) ((void (*)(id, SEL))LIOriginalWaveformVisualStyle)(selfView, _cmd);
+    LICleanMediaRemoteWaveformView(selfView);
+}
+
+static void LIWaveformArtworkFiltersHook(UIView *selfView, SEL _cmd) {
+    if (LIOriginalWaveformArtworkFilters) ((void (*)(id, SEL))LIOriginalWaveformArtworkFilters)(selfView, _cmd);
+    LICleanMediaRemoteWaveformView(selfView);
+}
+
+static void LIInstallMediaRemoteUIHooks(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    Class cls = NSClassFromString(@"MRUWaveformView");
+    if (!cls || cls == UIView.class || ![cls isSubclassOfClass:UIView.class]) return;
+
+    SEL selectors[5] = {
+        @selector(layoutSubviews),
+        @selector(didMoveToWindow),
+        NSSelectorFromString(@"updateLayers"),
+        NSSelectorFromString(@"updateVisualStyle"),
+        NSSelectorFromString(@"updateArtworkFilters")
+    };
+    IMP replacements[5] = {
+        (IMP)LIWaveformLayoutHook,
+        (IMP)LIWaveformWindowHook,
+        (IMP)LIWaveformUpdateLayersHook,
+        (IMP)LIWaveformVisualStyleHook,
+        (IMP)LIWaveformArtworkFiltersHook
+    };
+    IMP *originals[5] = {
+        &LIOriginalWaveformLayout,
+        &LIOriginalWaveformWindow,
+        &LIOriginalWaveformUpdateLayers,
+        &LIOriginalWaveformVisualStyle,
+        &LIOriginalWaveformArtworkFilters
+    };
+
+    for (unsigned i = 0; i < 5; ++i) {
+        Method m = class_getInstanceMethod(cls, selectors[i]);
+        if (!LISignature(m, 2)) continue;
+        class_addMethod(cls, selectors[i], method_getImplementation(m), method_getTypeEncoding(m));
+        unsigned count = 0;
+        Method *owned = class_copyMethodList(cls, &count);
+        Method local = NULL;
+        for (unsigned j = 0; j < count; ++j) {
+            if (method_getName(owned[j]) == selectors[i]) local = owned[j];
+        }
+        free(owned);
+        if (!local) continue;
+        *originals[i] = method_setImplementation(local, replacements[i]);
+    }
+    if (LIOriginalWaveformLayout || LIOriginalWaveformUpdateLayers) installed = YES;
+}
+
 __attribute__((constructor)) static void LIIslandMusicInitialize(void) {
     @autoreleasepool {
         NSBundle *bundle = NSBundle.mainBundle;
-        if (![bundle.bundleIdentifier isEqualToString:@"com.apple.springboard"] ||
+        NSString *bid = bundle.bundleIdentifier ?: @"";
+
+        if ([bid isEqualToString:@"com.apple.MediaRemoteUI"] ||
+            [bid isEqualToString:@"com.apple.MediaRemoteUIService"]) {
+            static dispatch_once_t mruOnce;
+            dispatch_once(&mruOnce, ^{
+                if ([NSThread isMainThread]) LIInstallMediaRemoteUIHooks();
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    LIInstallMediaRemoteUIHooks();
+                });
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    LIInstallMediaRemoteUIHooks();
+                });
+            });
+            return;
+        }
+
+        if (![bid isEqualToString:@"com.apple.springboard"] ||
             ![bundle.executablePath.lastPathComponent isEqualToString:@"SpringBoard"]) return;
 
         static dispatch_once_t once;

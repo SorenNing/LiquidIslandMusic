@@ -44,7 +44,7 @@ FULL_REFRACT_BEFORE = '''                    float2 z = nativeGlass
                         ? q - ng * innerOff'''
 FULL_REFRACT_AFTER = '''                    float2 liRel = (q - scaledCenter) / max(warpHalf, float2(1.0));
                     float liR2 = clamp(dot(liRel, liRel), 0.0, 2.0);
-                    float2 liDomeOff = liRel * (0.45 + 0.55 * liR2) * (min(warpHalf.x, warpHalf.y) * 0.42 * share);
+                    float2 liDomeOff = liRel * (0.40 + 0.60 * liR2) * (min(warpHalf.x, warpHalf.y) * 0.10 * share);
                     float2 z = nativeGlass
                         ? q - ng * innerOff - liDomeOff'''
 

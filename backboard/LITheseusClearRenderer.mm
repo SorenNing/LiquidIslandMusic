@@ -500,10 +500,10 @@ void LITheseusBuildClearParams(float widthPx,
     float coarseSigmaPt = hypotf(fullSigmaPt * kClearCoarseShare, kBlurSoftnessPt);
     float dropShadowSigmaPt = 0.699f * fminf(fmaxf(4.0f + (shortSidePt - 64.0f) * 5.0f / 24.0f, 4.0f), 24.0f);
 
-    float innerAmountPt = fminf(0.75f * shortSidePt, 78.0f);
-    float innerHeightPt = shortSidePt * 0.95f;
-    float outerAmountPt = fmaxf(16.0f, shortSidePt * 0.25f);
-    float outerHeightPt = fmaxf(16.0f, shortSidePt * 0.2f);
+    float innerAmountPt = fminf(0.24f * shortSidePt, 26.0f);
+    float innerHeightPt = fminf(0.28f * shortSidePt, 28.0f);
+    float outerAmountPt = fmaxf(14.0f, shortSidePt * 0.20f);
+    float outerHeightPt = fmaxf(14.0f, shortSidePt * 0.16f);
 
     // Matches TheseusConfiguration.clear + LIClearDockView.configure (bandBias = 0, padding = 0, iOS27).
     outParams->viewSize = simd_make_float2(wPx, hPx);
@@ -564,7 +564,7 @@ void LITheseusBuildClearParams(float widthPx,
     outParams->glassHighlight = simd_make_float4(1.2666f, 1.0528f, 0.2f, isDark ? 0.0f : 1.0f);
     outParams->glassScale = simd_make_float4(scale, 0.0f, 0.0f, 0.0f);
     outParams->glassBlur = simd_make_float4(0.0f, 0.0f, isDark ? 1.0f : 0.0f, hasCoarseBlur ? 1.0f : 0.0f);
-    outParams->glassBlurOpacity = simd_make_float4(0.35f, 0.25f, 0.25f, (shortSidePt * 0.5f) * scale);
+    outParams->glassBlurOpacity = simd_make_float4(0.60f, 0.35f, 0.35f, (shortSidePt * 0.5f) * scale);
     outParams->glassBlurSigma = simd_make_float4(fullSigmaPt * scale,
                                                  kBlurSoftnessPt * scale,
                                                  detailSigmaPt * scale,
