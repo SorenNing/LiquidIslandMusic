@@ -500,8 +500,8 @@ void LITheseusBuildClearParams(float widthPx,
     float coarseSigmaPt = hypotf(fullSigmaPt * kClearCoarseShare, kBlurSoftnessPt);
     float dropShadowSigmaPt = 0.699f * fminf(fmaxf(4.0f + (shortSidePt - 64.0f) * 5.0f / 24.0f, 4.0f), 24.0f);
 
-    float innerAmountPt = fminf(0.65f * shortSidePt, 56.0f);
-    float innerHeightPt = fminf(0.45f * shortSidePt, 42.0f);
+    float innerAmountPt = fminf(0.75f * shortSidePt, 78.0f);
+    float innerHeightPt = shortSidePt * 0.95f;
     float outerAmountPt = fmaxf(16.0f, shortSidePt * 0.25f);
     float outerHeightPt = fmaxf(16.0f, shortSidePt * 0.2f);
 
@@ -564,7 +564,7 @@ void LITheseusBuildClearParams(float widthPx,
     outParams->glassHighlight = simd_make_float4(1.2666f, 1.0528f, 0.2f, isDark ? 0.0f : 1.0f);
     outParams->glassScale = simd_make_float4(scale, 0.0f, 0.0f, 0.0f);
     outParams->glassBlur = simd_make_float4(0.0f, 0.0f, isDark ? 1.0f : 0.0f, hasCoarseBlur ? 1.0f : 0.0f);
-    outParams->glassBlurOpacity = simd_make_float4(1.0f, 0.5f, 0.5f, (shortSidePt * 0.5f) * scale);
+    outParams->glassBlurOpacity = simd_make_float4(0.35f, 0.25f, 0.25f, (shortSidePt * 0.5f) * scale);
     outParams->glassBlurSigma = simd_make_float4(fullSigmaPt * scale,
                                                  kBlurSoftnessPt * scale,
                                                  detailSigmaPt * scale,
