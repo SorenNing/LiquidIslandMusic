@@ -81,7 +81,7 @@ def main():
                 if 'Backboard' in path:
                     assert bundles == ['com.apple.backboardd'], f'Bad backboard Filter.plist: {bundles}'
                 else:
-                    assert bundles == ['com.apple.springboard'], f'Bad SpringBoard Filter.plist: {bundles}'
+                    assert bundles == ['com.apple.springboard', 'com.apple.MediaRemoteUI', 'com.apple.MediaRemoteUIService'], f'Bad SpringBoard Filter.plist: {bundles}'
             elif path.endswith('.dylib'):
                 info = macho_info(payload)
                 want = hex(EXPECTED_SUBTYPE[args.scheme])
